@@ -578,14 +578,34 @@ class TestOCRProcessorErrorHandling:
         assert "exceeds maximum" in (result.error or "")
 
 
-@pytest.mark.parametrize("model", ["gemini-3-flash-preview", "gemini-3.8-flash"])
-def test_gemini_3_flash_thinking_level_is_low(mock_config, model):
-    """gemini-3.8-flash rejects MINIMAL with HTTP 400; LOW is accepted by every 3.x Flash."""
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-3-flash-preview",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "models/gemini-4-hydrogen",
+    ],
+)
+def test_gemini_3_flash_and_4_thinking_level_is_low(mock_config, model):
+    """Gemini 3.x Flash and 4.x models reject MINIMAL with HTTP 400 and default to HIGH on 4.x;
+    explicit LOW cuts thinking-token overhead while staying accepted by all of them."""
     mock_config.model = model
     with patch("gemini_ocr.processor.genai"):
         processor = OCRProcessor(mock_config)
     thinking = processor._build_generation_config().thinking_config
+    assert thinking is not None
     assert str(thinking.thinking_level).upper().endswith("LOW")
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-3-pro"])
+def test_non_matching_models_omit_low_thinking_config(mock_config, model):
+    """Gemini 2.x and Gemini 3 Pro must not receive the 3.x-Flash/4.x LOW thinking config."""
+    mock_config.model = model
+    with patch("gemini_ocr.processor.genai"):
+        processor = OCRProcessor(mock_config)
+    assert processor._build_generation_config().thinking_config is None
 
 
 def test_printed_numbers_rule_in_every_prompt():

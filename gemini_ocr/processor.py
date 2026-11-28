@@ -319,18 +319,18 @@ class OCRProcessor:
         error_str = str(error).lower()
         return "429" in error_str or "rate limit" in error_str or "quota" in error_str
 
-    # Gemini 3.x Flash models use thinking architecture and need explicit config
-    # to avoid empty responses (thinking stalls at low temperature). LOW is the lowest
-    # level every 3.x Flash accepts: gemini-3.8-flash rejects MINIMAL with HTTP 400
-    # ("Thinking level MINIMAL is not supported for this model"), checked 2026-10-07.
-    # Does NOT match: gemini-2.x (different thinking API), gemini-3-pro (not Flash)
-    _GEMINI_3_FLASH_RE = re.compile(r"gemini-3(?:\.\d+)?-flash")
+    # Gemini 3.x Flash and Gemini 4.x models use thinking architecture (defaulting to
+    # HIGH on Gemini 4 Hydrogen/Neon, where hidden thinking tokens accounted for ~58%
+    # of per-page OCR spend). LOW is the lowest level every 3.x Flash and 4.x model
+    # accepts: both gemini-3.8-flash and gemini-4-hydrogen reject MINIMAL with HTTP 400.
+    # Does NOT match: gemini-2.x (different thinking API), gemini-3-pro (not Flash).
+    _LOW_THINKING_MODEL_RE = re.compile(r"gemini-(?:3(?:\.\d+)?-flash|4(?:\.\d+)?-)", re.IGNORECASE)
 
     def _build_generation_config(self) -> types.GenerateContentConfig:
-        """Build GenerateContentConfig, adding thinking config for Gemini 3 Flash models."""
+        """Build GenerateContentConfig, adding LOW thinking config for Gemini 3 Flash and 4.x."""
         kwargs: dict[str, Any] = {"temperature": 0.1}
 
-        if self._GEMINI_3_FLASH_RE.search(self.model_name):
+        if self._LOW_THINKING_MODEL_RE.search(self.model_name):
             kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_level=_THINKING_LEVEL,
             )
