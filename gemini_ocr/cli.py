@@ -10,18 +10,21 @@ from rich.console import Console
 from rich.table import Table
 
 from gemini_ocr import __version__
-from gemini_ocr.config import Config
+from gemini_ocr.config import DEFAULT_MODEL, Config
 from gemini_ocr.processor import OCRProcessor
 from gemini_ocr.processor import console as proc_console
 from gemini_ocr.utils import (
+    format_error,
     format_file_size,
     get_pdf_page_count,
     get_supported_files,
     is_pdf_file,
+    redact_secrets,
     setup_logging,
 )
 
 console = Console()
+err_console = Console(stderr=True)
 
 # Get original working directory if set (for wrapper scripts)
 _cwd_override = os.environ.get("GEMINI_OCR_CWD", "")
@@ -36,12 +39,14 @@ def _resolve_path(path: Path) -> Path:
 
 
 @click.command()
-@click.argument("input_path", type=click.Path(path_type=Path))
+@click.argument("input_path", type=click.Path(path_type=Path), required=False)
 @click.option(
     "-o",
+    "--output",
     "--output-dir",
+    "output_dir",
     type=click.Path(path_type=Path),
-    help="Output directory for results",
+    help="Output directory for results (default: <input-parent>/ocr/)",
 )
 @click.option(
     "--api-key",
@@ -53,7 +58,7 @@ def _resolve_path(path: Path) -> Path:
     "--model",
     type=str,
     default=None,
-    help="Gemini model to use (default: gemini-3.8-flash / $GEMINI_MODEL)",
+    help=f"Gemini model to use (default: {DEFAULT_MODEL} / $GEMINI_MODEL)",
 )
 @click.option(
     "--task",
@@ -136,7 +141,7 @@ def _resolve_path(path: Path) -> Path:
 )
 @click.version_option(version=__version__, prog_name="gemini-ocr")
 def cli(
-    input_path: Path,
+    input_path: Path | None,
     output_dir: Path | None,
     api_key: str | None,
     model: str | None,
@@ -170,7 +175,7 @@ def cli(
 
     # Mode flags are mutually exclusive (default, with neither, is "auto").
     if per_page and whole_pdf:
-        console.print("[red]Error:[/red] --per-page and --whole-pdf are mutually exclusive")
+        click.echo("Error: --per-page and --whole-pdf are mutually exclusive", err=True)
         sys.exit(1)
 
     # Handle --info flag
@@ -178,10 +183,14 @@ def cli(
         _show_info(api_key)
         return
 
+    if input_path is None:
+        ctx = click.get_current_context()
+        raise click.UsageError("Missing argument 'INPUT_PATH'.", ctx=ctx)
+
     # Resolve paths
     input_path = _resolve_path(input_path)
     if not input_path.exists():
-        console.print(f"[red]Error:[/red] Input path does not exist: {input_path}")
+        click.echo(f"Error: Input path does not exist: {input_path}", err=True)
         sys.exit(1)
 
     if output_dir:
@@ -197,6 +206,7 @@ def cli(
         _dry_run(input_path, output_dir)
         return
 
+    secrets: tuple[str, ...] = (api_key,) if api_key else ()
     try:
         # Load configuration
         if env_file:
@@ -207,6 +217,8 @@ def cli(
         # Pass CLI api_key directly to config (don't pollute os.environ)
         if api_key:
             config.api_key = api_key
+        if getattr(config, "api_key", None):
+            secrets = tuple(s for s in (api_key, config.api_key) if isinstance(s, str) and s)
 
         # Override config only when a flag was explicitly passed, so env-var /
         # .env precedence (GEMINI_MODEL, GEMINI_INCLUDE_IMAGES, GEMINI_MAX_WORKERS)
@@ -247,22 +259,34 @@ def cli(
             console.print("\n[bold green]Done![/bold green]\n")
 
         # Uniform exit policy (canon SYS-02): nonzero if any file/page failed,
-        # across both single-file and batch runs.
-        if outcome.exit_code != 0:
-            sys.exit(outcome.exit_code)
+        # across both single-file and batch runs. Emit actionable error summary
+        # on the last line of stderr so callers (e.g. socr) always see the reason.
+        exit_code = outcome.exit_code
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+            raw_errors = getattr(processor, "last_errors", None)
+            if not isinstance(raw_errors, (list, tuple)) or not raw_errors:
+                raw_failures = getattr(outcome, "failures", None)
+                raw_errors = raw_failures if isinstance(raw_failures, (list, tuple)) else []
+            summary = (
+                "; ".join(str(err) for err in raw_errors[-3:])
+                if raw_errors
+                else f"OCR failed (exit {exit_code})"
+            )
+            click.echo(f"Error: {redact_secrets(summary, secrets)}", err=True)
+            sys.exit(exit_code)
 
     except ValueError as e:
-        console.print(f"\n[red]Error:[/red] {e}\n")
+        click.echo(f"Error: {format_error(e, secrets)}", err=True)
         sys.exit(1)
     except KeyboardInterrupt:
-        console.print("\n[yellow]Interrupted[/yellow]\n")
+        click.echo("Interrupted", err=True)
         sys.exit(130)
     except Exception as e:
-        console.print(f"\n[red]Error:[/red] {e}\n")
         if verbose:
             import traceback
 
-            traceback.print_exc(file=sys.stderr)
+            click.echo(redact_secrets(traceback.format_exc(), secrets).rstrip(), err=True)
+        click.echo(f"Error: {format_error(e, secrets)}", err=True)
         sys.exit(1)
 
 
@@ -339,12 +363,14 @@ def _show_info(api_key: str | None = None) -> None:
                 console.print("[green]API connection successful[/green]")
                 console.print(f"[dim]Available models: {len(models)}[/dim]")
             except Exception as e:
-                console.print(f"[red]API connection failed:[/red] {e}")
+                err_console.print(
+                    f"[red]API connection failed:[/red] {format_error(e, (config.api_key,))}"
+                )
         else:
             console.print("[yellow]Set GEMINI_API_KEY to enable API features[/yellow]")
 
     except Exception as e:
-        console.print(f"[red]Error loading config:[/red] {e}")
+        err_console.print(f"[red]Error loading config:[/red] {format_error(e, (api_key or '',))}")
 
     console.print()
     console.print("[bold]Supported Formats:[/bold]")

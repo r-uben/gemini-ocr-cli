@@ -441,7 +441,37 @@ class TestOCRProcessorPerPage:
         result = processor.process_pdf(sample_pdf, show_progress=False, per_page=True)
         assert not result.success
         assert 1 in result.page_errors
-        assert result.status.value in ("partial", "failed")
+        assert result.page_count == 1
+        assert result.recovered_page_numbers == [2]
+        assert "*[OCR failed" not in result.text
+        assert result.status.value == "partial"
+
+    def test_pdf_two_of_three_pages_fail_is_still_partial(self, processor, tmp_path):
+        import fitz
+
+        pdf = tmp_path / "three.pdf"
+        doc = fitz.open()
+        for i in range(3):
+            p = doc.new_page()
+            p.insert_text((72, 72), f"Page {i + 1}")
+        doc.save(pdf)
+        doc.close()
+
+        from tests.conftest import make_gemini_response
+
+        calls = {"n": 0}
+
+        def gen(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] in (1, 3):
+                raise ValueError(f"page {calls['n']} boom")
+            return make_gemini_response("page 2 ok")
+
+        processor.client.models.generate_content.side_effect = gen
+        result = processor.process_pdf(pdf, show_progress=False, per_page=True)
+        assert result.status.value == "partial"
+        assert result.page_count == 1
+        assert result.recovered_page_numbers == [2]
 
 
 class TestOCRProcessorSaveResults:
@@ -485,7 +515,15 @@ class TestOCRProcessorSaveResults:
         assert not content.lstrip().startswith("---")
         assert "OCR Results" not in content
 
-    def test_save_results_handles_failure(self, processor, tmp_path, sample_image):
+    def test_save_results_handles_failure_without_placeholder(
+        self, processor, tmp_path, sample_image
+    ):
+        output_dir = tmp_path / "output"
+        stale_dir = output_dir / "sample_png"
+        stale_dir.mkdir(parents=True)
+        stale_md = stale_dir / "sample.md"
+        stale_md.write_text("stale content", encoding="utf-8")
+
         result = OCRResult(
             file_path=sample_image,
             pages=[],
@@ -493,13 +531,9 @@ class TestOCRProcessorSaveResults:
             error="API timeout",
             processing_time=1.0,
         )
-        output_dir = tmp_path / "output"
-        output_dir.mkdir()
         output_path = processor.save_results(result, output_dir, "sample.png")
-        content = output_path.read_text()
-        # Failure marker present; raw error not leaked into the .md body.
-        assert "OCR Failed" in content
-        assert "API timeout" not in content
+        assert output_path is None
+        assert not stale_md.exists()
 
     def test_save_results_with_extracted_images(self, processor, tmp_path, sample_pdf):
         # A 1x1 PNG so PIL can open/re-encode it.
@@ -617,3 +651,167 @@ def test_printed_numbers_rule_in_every_prompt():
     for task, prompt in OCR_PROMPTS.items():
         assert _PRINTED_NUMBERS_RULE in prompt, task
         assert _PRINTED_NUMBERS_RULE in OCR_PROMPTS_NATIVE[task], task
+
+
+class TestSDKErrorFormattingAndRetry:
+    """Modern google-genai error handling, FinishReason reporting, redaction, token logging."""
+
+    def test_api_error_retryable_classification(self):
+        from google.genai import errors as genai_errors
+
+        err_429 = genai_errors.ClientError(
+            429,
+            {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+        )
+        err_503 = genai_errors.ServerError(
+            503, {"error": {"code": 503, "message": "Model overloaded", "status": "UNAVAILABLE"}}
+        )
+        err_400 = genai_errors.ClientError(
+            400, {"error": {"code": 400, "message": "Bad request", "status": "INVALID_ARGUMENT"}}
+        )
+        err_cap = genai_errors.ClientError(
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "message": "Monthly spending cap exceeded",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
+        assert OCRProcessor._is_retryable(err_429) is True
+        assert OCRProcessor._is_retryable(err_503) is True
+        assert OCRProcessor._is_retryable(err_400) is False
+        assert OCRProcessor._is_retryable(err_cap) is False
+
+    def test_finish_reason_recitation_and_safety_reporting(
+        self, mock_config, mock_genai_client, sample_image, caplog
+    ):
+        import logging
+
+        from google.genai import types
+
+        with patch("gemini_ocr.processor.genai") as mock_genai:
+            mock_genai.Client.return_value = mock_genai_client
+            proc = OCRProcessor(mock_config)
+            proc.client = mock_genai_client
+
+        cand = MagicMock()
+        cand.finish_reason = types.FinishReason.RECITATION
+        cand.content = MagicMock(parts=[])
+        cand.safety_ratings = None
+        resp = MagicMock()
+        resp.candidates = [cand]
+        resp.usage_metadata = None
+        proc.client.models.generate_content.return_value = resp
+
+        with caplog.at_level(logging.ERROR, logger="gemini_ocr.processor"):
+            result = proc.process_image(sample_image)
+
+        assert not result.success
+        assert "FinishReason.RECITATION" in (result.error or "")
+        assert "recitation" in (result.error or "").lower()
+        assert any("FinishReason.RECITATION" in rec.message for rec in caplog.records)
+
+        # SAFETY with partial text still fails as blocked
+        part = MagicMock()
+        part.text = "partial censored"
+        part.thought = False
+        cand.finish_reason = types.FinishReason.SAFETY
+        cand.content = MagicMock(parts=[part])
+        result_safety = proc.process_image(sample_image)
+        assert not result_safety.success
+        assert "FinishReason.SAFETY" in (result_safety.error or "")
+        assert "blocked" in (result_safety.error or "").lower()
+
+        # Empty candidates with prompt_feedback.block_reason
+        resp_blocked = MagicMock()
+        resp_blocked.candidates = []
+        resp_blocked.prompt_feedback = MagicMock(block_reason=types.BlockedReason.SAFETY)
+        proc.client.models.generate_content.return_value = resp_blocked
+        result_fb = proc.process_image(sample_image)
+        assert not result_fb.success
+        assert "SAFETY" in (result_fb.error or "")
+        assert "blocked" in (result_fb.error or "").lower()
+
+    def test_token_usage_logging_and_mock_guard(
+        self, mock_config, mock_genai_client, sample_image, caplog
+    ):
+        import logging
+
+        from tests.conftest import make_gemini_response
+
+        with patch("gemini_ocr.processor.genai") as mock_genai:
+            mock_genai.Client.return_value = mock_genai_client
+            proc = OCRProcessor(mock_config)
+            proc.client = mock_genai_client
+
+        # Unconfigured MagicMock usage_metadata must NOT log bogus counts
+        unconfigured = make_gemini_response("ok")
+        unconfigured.usage_metadata = MagicMock()
+        proc.client.models.generate_content.return_value = unconfigured
+        with caplog.at_level(logging.INFO, logger="gemini_ocr.processor"):
+            r0 = proc.process_image(sample_image)
+        assert r0.input_tokens is None
+        assert not any("Token usage" in rec.message for rec in caplog.records)
+
+        # Real int counts are logged in socr-parseable format and stored on OCRResult
+        usage = MagicMock()
+        usage.prompt_token_count = 150
+        usage.candidates_token_count = 42
+        usage.thoughts_token_count = 10
+        usage.cached_content_token_count = 0
+        usage.total_token_count = 202
+        proc.client.models.generate_content.return_value = make_gemini_response(
+            "ok", usage_metadata=usage
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="gemini_ocr.processor"):
+            r1 = proc.process_image(sample_image)
+        assert r1.input_tokens == 150
+        assert r1.output_tokens == 42
+        assert any("input_tokens=150 output_tokens=42" in rec.message for rec in caplog.records)
+
+    def test_api_key_never_leaks_in_errors_or_metadata(
+        self, mock_config, mock_genai_client, sample_image, tmp_path, caplog
+    ):
+        import json
+        import logging
+
+        from google.genai import errors as genai_errors
+
+        secret = "AIzaSySuperSecretKey1234567890ABCD"
+        mock_config.api_key = secret
+        with patch("gemini_ocr.processor.genai") as mock_genai:
+            mock_genai.Client.return_value = mock_genai_client
+            proc = OCRProcessor(mock_config)
+            proc.client = mock_genai_client
+
+        err = genai_errors.ClientError(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": (
+                        f"API key not valid for https://generativelanguage.googleapis.com"
+                        f"/v1beta/models?key={secret} x-goog-api-key: {secret}"
+                    ),
+                    "status": "PERMISSION_DENIED",
+                }
+            },
+        )
+        proc.client.models.generate_content.side_effect = err
+
+        out = tmp_path / "out"
+        with caplog.at_level(logging.ERROR, logger="gemini_ocr.processor"):
+            outcome = proc.process(sample_image, output_path=out)
+
+        assert outcome.exit_code != 0
+        assert all(secret not in rec.message for rec in caplog.records)
+        assert all(secret not in msg for msg in proc.last_errors)
+        assert any("HTTP 403 PERMISSION_DENIED" in msg for msg in proc.last_errors)
+
+        meta = json.loads((out / "sample_png" / "metadata.json").read_text())
+        assert secret not in (meta.get("error") or "")
+        assert "HTTP 403 PERMISSION_DENIED" in (meta.get("error") or "")
+        assert "[REDACTED]" in (meta.get("error") or "")

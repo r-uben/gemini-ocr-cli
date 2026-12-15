@@ -6,6 +6,8 @@ from pathlib import Path
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_MODEL = "gemini-4-hydrogen"
+
 
 class Config(BaseSettings):
     """Configuration settings for Gemini OCR."""
@@ -42,7 +44,7 @@ class Config(BaseSettings):
 
     # Model Configuration
     model: str = Field(
-        default="gemini-3.8-flash",
+        default=DEFAULT_MODEL,
         description="Gemini model to use for OCR",
     )
 

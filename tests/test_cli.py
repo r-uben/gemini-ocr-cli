@@ -31,11 +31,14 @@ class TestCLIBasics:
     def test_cli_shows_options(self, runner):
         result = runner.invoke(cli, ["--help"])
         assert result.exit_code == 0
+        assert "--output" in result.output
         assert "--output-dir" in result.output
         assert "--api-key" in result.output
         assert "--model" in result.output
         assert "--dry-run" in result.output
         assert "--quiet" in result.output
+        assert "--verbose" in result.output
+        assert "--reprocess" in result.output
         assert "--workers" in result.output
         assert "--per-page" in result.output
         assert "--whole-pdf" in result.output
@@ -84,8 +87,24 @@ class TestProcessCommand:
         output_dir = tmp_path / "output"
         with patch("gemini_ocr.cli.OCRProcessor") as mock_processor:
             mock_instance = MagicMock()
+            mock_instance.process.return_value = MagicMock(outputs=[], exit_code=0)
             mock_processor.return_value = mock_instance
-            runner.invoke(cli, [str(sample_pdf), "-o", str(output_dir), "--api-key", "test-key"])
+            result = runner.invoke(
+                cli, [str(sample_pdf), "-o", str(output_dir), "--api-key", "test-key"]
+            )
+            assert result.exit_code == 0
+
+    def test_process_with_long_output_flag(self, runner, sample_pdf, tmp_path):
+        output_dir = tmp_path / "output"
+        with patch("gemini_ocr.cli.OCRProcessor") as mock_processor:
+            mock_instance = MagicMock()
+            mock_instance.process.return_value = MagicMock(outputs=[], exit_code=0)
+            mock_processor.return_value = mock_instance
+            result = runner.invoke(
+                cli, [str(sample_pdf), "--output", str(output_dir), "--api-key", "test-key"]
+            )
+            assert result.exit_code == 0
+            assert mock_instance.process.call_args.kwargs["output_path"] == output_dir
 
 
 class TestDryRun:
@@ -118,6 +137,17 @@ class TestInfoFlag:
             assert "System Information" in result.output
             assert "Python" in result.output
 
+    def test_info_without_input_path(self, runner):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
+            result = runner.invoke(cli, ["--info"])
+            assert result.exit_code == 0
+            assert "System Information" in result.output
+
+    def test_missing_input_path_without_info_is_usage_error(self, runner):
+        result = runner.invoke(cli, [])
+        assert result.exit_code == 2
+        assert "Missing argument 'INPUT_PATH'" in result.output
+
     def test_info_shows_config(self, runner):
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
@@ -137,6 +167,88 @@ class TestQuietMode:
     def test_quiet_suppresses_banner(self, runner, sample_pdf):
         with patch("gemini_ocr.cli.OCRProcessor") as mock_processor:
             mock_instance = MagicMock()
+            mock_instance.process.return_value = MagicMock(outputs=[], exit_code=0)
             mock_processor.return_value = mock_instance
             result = runner.invoke(cli, [str(sample_pdf), "--api-key", "test-key", "--quiet"])
+            assert result.exit_code == 0
             assert "Gemini OCR" not in result.output
+
+    def test_quiet_mode_image_dir_failure_writes_structured_stderr_without_leaking_key(
+        self, tmp_path
+    ):
+        from google.genai import errors as genai_errors
+        from PIL import Image as _Image
+
+        images_dir = tmp_path / "images"
+        images_dir.mkdir()
+        _Image.new("RGB", (40, 40), "white").save(images_dir / "page_0001.png")
+        _Image.new("RGB", (40, 40), "white").save(images_dir / "page_0002.png")
+        out_dir = tmp_path / "out"
+        secret = "AIzaSySecretCliKey9876543210XYZ"
+
+        resp_ok = MagicMock()
+        part = MagicMock()
+        part.text = "Page 1 ok"
+        part.thought = False
+        cand = MagicMock()
+        cand.content = MagicMock(parts=[part])
+        cand.finish_reason = "STOP"
+        resp_ok.candidates = [cand]
+        resp_ok.usage_metadata = None
+
+        err = genai_errors.ClientError(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": f"Denied for key={secret}",
+                    "status": "PERMISSION_DENIED",
+                }
+            },
+        )
+        calls = {"n": 0}
+
+        def gen(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise err
+            return resp_ok
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = gen
+
+        runner = (
+            CliRunner(mix_stderr=False)
+            if "mix_stderr" in CliRunner.__init__.__code__.co_varnames
+            else CliRunner()
+        )
+        with patch("gemini_ocr.processor.genai") as mock_genai:
+            mock_genai.Client.return_value = mock_client
+            result = runner.invoke(
+                cli,
+                [
+                    str(images_dir),
+                    "-o",
+                    str(out_dir),
+                    "--api-key",
+                    secret,
+                    "--model",
+                    "gemini-4-hydrogen",
+                    "-q",
+                ],
+            )
+
+        assert result.exit_code == 1
+        assert (out_dir / "page_0001_png" / "page_0001.md").exists()
+        assert not (out_dir / "page_0002_png" / "page_0002.md").exists()
+        stdout_text = result.stdout if hasattr(result, "stdout") else result.output
+        stderr_text = (
+            result.stderr if hasattr(result, "stderr") and result.stderr else result.output
+        )
+        assert "page_0001.md" in stdout_text
+        assert "page_0002.md" not in stdout_text
+        assert secret not in stdout_text
+        assert secret not in stderr_text
+        last_err_line = stderr_text.strip().splitlines()[-1]
+        assert "HTTP 403 PERMISSION_DENIED" in last_err_line
+        assert "page_0002.png" in last_err_line
