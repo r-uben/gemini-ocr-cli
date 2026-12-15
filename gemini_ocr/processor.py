@@ -35,6 +35,7 @@ from typing import Any
 
 import fitz  # PyMuPDF
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from ocr_output_contract import (
     PAGE_MARKER_RE,
@@ -67,11 +68,13 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeRe
 from gemini_ocr.config import Config
 from gemini_ocr.utils import (
     extract_pdf_images,
+    format_error,
     format_file_size,
     get_pdf_page_count,
     get_supported_files,
     is_image_file,
     is_pdf_file,
+    redact_secrets,
 )
 
 logger = logging.getLogger(__name__)
@@ -223,18 +226,60 @@ def _strip_end_sentinel(text: str) -> str:
     return _OCR_END_SENTINEL_RE.sub("", text or "")
 
 
-#: Thinking level sent to Gemini 3.x Flash models (see ``_build_generation_config``).
-_THINKING_LEVEL = "LOW"
+#: Thinking level sent to Gemini 3.x Flash and 4.x models (see ``_build_generation_config``).
+_THINKING_LEVEL = types.ThinkingLevel.LOW
+
+#: Finish reasons indicating the model refused/blocked the output rather than completing OCR.
+_BLOCKING_FINISH_REASONS = frozenset(
+    {
+        "SAFETY",
+        "RECITATION",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_RECITATION",
+        "IMAGE_PROHIBITED_CONTENT",
+    }
+)
+
+
+def _finish_reason_name(finish_reason: Any) -> str:
+    """Normalize a finish_reason enum/string to uppercase token name."""
+    if finish_reason is None:
+        return ""
+    name = getattr(finish_reason, "name", None)
+    raw = name if isinstance(name, str) else str(finish_reason)
+    if raw.startswith("FinishReason."):
+        raw = raw.split(".", 1)[1]
+    return raw.strip().upper()
+
+
+def _int_or_none(value: Any) -> int | None:
+    """Return ``value`` if it is a real int (rejecting bools and MagicMocks)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """Token counts extracted from a Gemini GenerateContentResponse."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thoughts_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    has_usage: bool = False
 
 
 @dataclass
 class OCRResult:
     """Result from processing a document (one or more pages).
 
-    ``pages`` holds the per-page markdown text in order. ``success`` is True only
-    when every page succeeded; ``page_errors`` maps a 1-indexed page number to
-    its error string for any page that failed (a partial document has both some
-    text and some entries here).
+    ``pages`` holds the per-page markdown text for succeeded pages in order.
+    ``success`` is True only when every page succeeded; ``page_errors`` maps a
+    1-indexed page number to its error string for any page that failed (a
+    partial document has both some succeeded pages and some entries here).
     """
 
     file_path: Path
@@ -249,12 +294,11 @@ class OCRResult:
     #: True when ``auto`` mode tried whole-PDF, detected truncation, and redid the
     #: document page-by-page. Recorded in metadata so the fallback is non-silent.
     fell_back_from_whole_pdf: bool = False
-    #: Physical PDF page numbers recovered from the native ``## Page N`` markers,
-    #: aligned 1:1 with ``pages``. Set only on the whole-PDF path; ``None`` for the
-    #: per-page path (which already labels pages 1..N by construction). Passed to
-    #: ``assemble_pages(page_numbers=...)`` so a model-skipped page is NOT silently
-    #: renumbered under ``--whole-pdf``.
+    #: Physical PDF page numbers corresponding 1:1 with ``pages`` when pages are
+    #: non-contiguous (whole-PDF with blank pages omitted, or per-page partial).
     recovered_page_numbers: list[int] | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
     @property
     def page_count(self) -> int:
@@ -265,16 +309,11 @@ class OCRResult:
         """Map the result to a contract status enum.
 
         ``completed`` = every attempted page succeeded; ``partial`` = some pages
-        succeeded and some failed; ``failed`` = no page produced usable text
-        (every page failed, or the document could not be opened at all). Note
-        that failed page slots carry a placeholder marker, so we count genuine
-        successes via ``page_count - len(page_errors)`` rather than by scanning
-        the (placeholder-filled) page text.
+        succeeded and some failed; ``failed`` = no page produced usable text.
         """
         if self.success and not self.page_errors:
             return Status.COMPLETED
-        succeeded = self.page_count - len(self.page_errors)
-        if succeeded > 0:
+        if self.page_count > 0:
             return Status.PARTIAL
         return Status.FAILED
 
@@ -298,12 +337,35 @@ class OCRProcessor:
         #: ``process()`` call. Stamped into every DocMetadata so re-runs under a
         #: different model/mode/prompt invalidate the cache (see RootIndex.is_completed).
         self._run_fingerprint: str | None = None
+        #: Actionable redacted error strings recorded during the latest ``process()`` call.
+        self.last_errors: list[str] = []
         logger.info(f"Initialized OCRProcessor with model: {config.model}")
+
+    def _format_error(self, error: Exception) -> str:
+        """Format ``error`` into a single-line, redacted, actionable error message."""
+        return format_error(error, (self.config.api_key,))
 
     @staticmethod
     def _is_retryable(error: Exception) -> bool:
         """Check if an error is transient and worth retrying."""
-        # Google GenAI SDK typed errors
+        error_str = str(error).lower()
+        if any(
+            tok in error_str
+            for tok in ("spending cap", "monthly spending", "budget exhaust", "payment required")
+        ):
+            return False
+
+        # Modern google-genai SDK typed errors (ClientError / ServerError -> APIError)
+        code = getattr(error, "code", None)
+        if isinstance(error, genai_errors.APIError) or (
+            isinstance(code, int) and not isinstance(code, bool)
+        ):
+            if code in (429, 500, 502, 503, 504):
+                return True
+            if isinstance(code, int) and 400 <= code < 500:
+                return False
+
+        # Legacy / mocked SDK typed error names
         for exc_name in ("ResourceExhausted", "InternalServerError", "ServiceUnavailable"):
             if type(error).__name__ == exc_name:
                 return True
@@ -315,9 +377,18 @@ class OCRProcessor:
         # Network-level transient errors
         if isinstance(error, (TimeoutError, ConnectionError, OSError)):
             return True
-        # Check error message for rate-limit indicators
-        error_str = str(error).lower()
-        return "429" in error_str or "rate limit" in error_str or "quota" in error_str
+        # Check error message for transient indicators
+        return any(
+            tok in error_str
+            for tok in (
+                "429",
+                "rate limit",
+                "quota",
+                "resource_exhausted",
+                "unavailable",
+                "timed out",
+            )
+        )
 
     # Gemini 3.x Flash and Gemini 4.x models use thinking architecture (defaulting to
     # HIGH on Gemini 4 Hydrogen/Neon, where hidden thinking tokens accounted for ~58%
@@ -338,24 +409,65 @@ class OCRProcessor:
         return types.GenerateContentConfig(**kwargs)
 
     @staticmethod
+    def _extract_usage(response: Any) -> TokenUsage:
+        """Extract token counts from ``response.usage_metadata`` safely."""
+        usage = getattr(response, "usage_metadata", None)
+        if usage is None:
+            return TokenUsage()
+        inp = _int_or_none(getattr(usage, "prompt_token_count", None))
+        out = _int_or_none(getattr(usage, "candidates_token_count", None))
+        thoughts = _int_or_none(getattr(usage, "thoughts_token_count", None))
+        cached = _int_or_none(getattr(usage, "cached_content_token_count", None))
+        total = _int_or_none(getattr(usage, "total_token_count", None))
+        has_usage = any(v is not None for v in (inp, out, thoughts, cached, total))
+        return TokenUsage(
+            input_tokens=inp or 0,
+            output_tokens=out or 0,
+            thoughts_tokens=thoughts or 0,
+            cached_tokens=cached or 0,
+            total_tokens=total or 0,
+            has_usage=has_usage,
+        )
+
+    @staticmethod
+    def _log_token_usage(label: str, input_tokens: int, output_tokens: int, **extras: int) -> None:
+        """Log token usage in a format parseable by ``socr.routing.cascade_policy``."""
+        extra_parts = [f"{k}={v}" for k, v in extras.items() if v]
+        suffix = f" ({', '.join(extra_parts)})" if extra_parts else ""
+        logger.info(
+            "Token usage (%s): input_tokens=%d output_tokens=%d%s",
+            label,
+            input_tokens,
+            output_tokens,
+            suffix,
+        )
+
+    @staticmethod
     def _extract_text(response: Any) -> tuple[str, Any]:
         """Extract ``(text, finish_reason)`` from a GenerateContentResponse.
 
         Walks ``candidates[0].content.parts`` explicitly: the ``.text`` shortcut
         returns None when parts include thought summaries, non-text parts, or when
-        finish_reason != STOP, which is common with Gemini 3.x thinking models.
+        finish_reason != STOP, which is common with Gemini 3.x/4.x thinking models.
 
         The ``finish_reason`` is returned alongside the text so callers can detect
         length-limited truncation (used by native-mode auto-fallback). Raises
-        ``RuntimeError`` on an empty extraction.
+        ``RuntimeError`` on an empty extraction or a safety/recitation block.
         """
         candidates = getattr(response, "candidates", None) or []
         if not candidates:
             feedback = getattr(response, "prompt_feedback", None)
+            block_reason = getattr(feedback, "block_reason", None)
+            if block_reason is not None:
+                raise RuntimeError(
+                    f"Empty response: no candidates, block_reason={block_reason}, "
+                    f"prompt_feedback={feedback} (candidate was blocked)"
+                )
             raise RuntimeError(f"Empty response: no candidates (prompt_feedback={feedback})")
 
         candidate = candidates[0]
         finish = getattr(candidate, "finish_reason", None)
+        finish_name = _finish_reason_name(finish)
         content = getattr(candidate, "content", None)
         parts = getattr(content, "parts", None) or []
         text = "".join(
@@ -365,15 +477,36 @@ class OCRProcessor:
         if not text:
             safety = getattr(candidate, "safety_ratings", None)
             part_types = [type(p).__name__ for p in parts]
+            if "RECITATION" in finish_name:
+                detail = " (blocked by recitation/copyright filter)"
+            elif finish_name in _BLOCKING_FINISH_REASONS:
+                detail = f" (candidate was blocked: {finish_name})"
+            elif finish_name in TRUNCATION_FINISH_REASONS:
+                detail = " (output hit token limit)"
+            else:
+                detail = ""
             raise RuntimeError(
                 f"Empty response: finish_reason={finish}, "
                 f"len(parts)={len(parts)}, part_types={part_types}, "
-                f"safety_ratings={safety}"
+                f"safety_ratings={safety}{detail}"
             )
+
+        if finish_name in _BLOCKING_FINISH_REASONS:
+            safety = getattr(candidate, "safety_ratings", None)
+            if "RECITATION" in finish_name:
+                detail = "blocked by recitation/copyright filter"
+            else:
+                detail = f"candidate was blocked: {finish_name}"
+            raise RuntimeError(
+                f"Blocked response: finish_reason={finish}, safety_ratings={safety} ({detail})"
+            )
+
         return text, finish
 
-    def _call_with_retry_detailed(self, contents: list[Any], prompt: str) -> tuple[str, Any]:
-        """Call generate_content with backoff; return ``(text, finish_reason)``."""
+    def _call_with_retry_with_usage(
+        self, contents: list[Any], prompt: str
+    ) -> tuple[str, Any, TokenUsage]:
+        """Call generate_content with backoff; return ``(text, finish_reason, usage)``."""
         max_attempts = self.config.max_retries + 1
         base_delay = self.config.retry_base_delay
         config = self._build_generation_config()
@@ -385,7 +518,9 @@ class OCRProcessor:
                     contents=[prompt, *contents],
                     config=config,
                 )
-                return self._extract_text(response)
+                text, finish = self._extract_text(response)
+                usage = self._extract_usage(response)
+                return text, finish, usage
             except Exception as e:
                 is_last = attempt == max_attempts - 1
                 if is_last or not self._is_retryable(e):
@@ -395,15 +530,20 @@ class OCRProcessor:
                     "Retryable error (attempt %d/%d): %s. Retrying in %.1fs...",
                     attempt + 1,
                     max_attempts,
-                    e,
+                    self._format_error(e),
                     delay,
                 )
                 time.sleep(delay)
         raise RuntimeError("Retry loop exited unexpectedly")
 
+    def _call_with_retry_detailed(self, contents: list[Any], prompt: str) -> tuple[str, Any]:
+        """Call generate_content with backoff; return ``(text, finish_reason)``."""
+        text, finish, _usage = self._call_with_retry_with_usage(contents, prompt)
+        return text, finish
+
     def _call_with_retry(self, contents: list[Any], prompt: str) -> str:
         """Call generate_content with backoff; return just the extracted text."""
-        text, _finish = self._call_with_retry_detailed(contents, prompt)
+        text, _finish, _usage = self._call_with_retry_with_usage(contents, prompt)
         return text
 
     def _upload_file(self, file_path: Path) -> Any:
@@ -413,6 +553,8 @@ class OCRProcessor:
 
         uploaded = self.client.files.upload(file=str(file_path))
 
+        remote_name = uploaded.name or ""
+
         # Bound the PROCESSING poll: an upload stuck in PROCESSING must not hang a
         # worker / single-file run forever on the now-default native path. On
         # timeout, delete the orphan remote object and raise so the per-file
@@ -420,26 +562,35 @@ class OCRProcessor:
         deadline = time.monotonic() + UPLOAD_POLL_TIMEOUT_S
         while uploaded.state == "PROCESSING":
             if time.monotonic() >= deadline:
-                try:
-                    self.client.files.delete(name=uploaded.name)
-                except Exception as del_err:
-                    logger.debug(f"Failed to delete stuck-upload remote file: {del_err}")
+                if remote_name:
+                    try:
+                        self.client.files.delete(name=remote_name)
+                    except Exception as del_err:
+                        logger.debug(
+                            "Failed to delete stuck-upload remote file: %s",
+                            self._format_error(del_err),
+                        )
                 raise RuntimeError(
                     f"File upload stuck in PROCESSING after {UPLOAD_POLL_TIMEOUT_S:.0f}s: "
                     f"{file_path.name}"
                 )
             time.sleep(UPLOAD_POLL_INTERVAL_S)
-            uploaded = self.client.files.get(name=uploaded.name)
+            uploaded = self.client.files.get(name=remote_name)
+            remote_name = uploaded.name or remote_name
 
         if uploaded.state == "FAILED":
             # The upload created a remote object even though processing failed.
             # Delete it here (the caller's finally never sees this orphan because
             # _upload_file did not return it) so it does not linger 48h.
-            try:
-                self.client.files.delete(name=uploaded.name)
-            except Exception as del_err:
-                logger.debug(f"Failed to delete failed-upload remote file: {del_err}")
-            raise RuntimeError(f"File upload failed: {uploaded.name}")
+            if remote_name:
+                try:
+                    self.client.files.delete(name=remote_name)
+                except Exception as del_err:
+                    logger.debug(
+                        "Failed to delete failed-upload remote file: %s",
+                        self._format_error(del_err),
+                    )
+            raise RuntimeError(f"File upload failed: {remote_name or file_path.name}")
 
         if self.config.verbose:
             console.print(f"[dim]Upload complete: {uploaded.name}[/dim]")
@@ -455,6 +606,18 @@ class OCRProcessor:
         buffer.seek(0)
         return types.Part.from_bytes(data=buffer.getvalue(), mime_type="image/jpeg")
 
+    def _ocr_image_with_usage(
+        self,
+        image: Image.Image,
+        task: str,
+        custom_prompt: str | None,
+    ) -> tuple[str, TokenUsage]:
+        """Run OCR on a single in-memory image and return ``(markdown, usage)``."""
+        prompt = custom_prompt or OCR_PROMPTS.get(task, OCR_PROMPTS["convert"])
+        image_part = self._pil_to_part(image)
+        text, _finish, usage = self._call_with_retry_with_usage([image_part], prompt)
+        return text, usage
+
     def _ocr_image(
         self,
         image: Image.Image,
@@ -462,9 +625,8 @@ class OCRProcessor:
         custom_prompt: str | None,
     ) -> str:
         """Run OCR on a single in-memory image and return its markdown text."""
-        prompt = custom_prompt or OCR_PROMPTS.get(task, OCR_PROMPTS["convert"])
-        image_part = self._pil_to_part(image)
-        return self._call_with_retry([image_part], prompt)
+        text, _usage = self._ocr_image_with_usage(image, task, custom_prompt)
+        return text
 
     def process_image(
         self,
@@ -476,25 +638,37 @@ class OCRProcessor:
         start_time = time.time()
         try:
             self.config.validate_file_size(image_path)
-            image = Image.open(image_path)
+            image: Image.Image = Image.open(image_path)
             if image.mode != "RGB":
                 image = image.convert("RGB")
-            text = self._ocr_image(image, task, custom_prompt)
+            text, usage = self._ocr_image_with_usage(image, task, custom_prompt)
+            if usage.has_usage:
+                self._log_token_usage(
+                    image_path.name,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    thoughts_tokens=usage.thoughts_tokens,
+                    cached_tokens=usage.cached_tokens,
+                    total_tokens=usage.total_tokens,
+                )
             return OCRResult(
                 file_path=image_path,
                 pages=[text],
                 success=True,
                 processing_time=time.time() - start_time,
+                input_tokens=usage.input_tokens if usage.has_usage else None,
+                output_tokens=usage.output_tokens if usage.has_usage else None,
             )
         except Exception as e:
-            logger.error(f"Error processing {image_path}: {e}")
+            err_msg = self._format_error(e)
+            logger.error("Error processing %s: %s", image_path, err_msg)
             return OCRResult(
                 file_path=image_path,
                 pages=[],
                 success=False,
-                error=str(e),
+                error=err_msg,
                 processing_time=time.time() - start_time,
-                page_errors={1: str(e)},
+                page_errors={1: err_msg},
             )
 
     def process_pdf(
@@ -602,10 +776,24 @@ class OCRProcessor:
                     progress.add_task("Uploading PDF...", total=None)
                     uploaded_file = self._upload_file(pdf_path)
                     progress.update(progress.task_ids[0], description="Processing...")
-                    text, finish_reason = self._call_with_retry_detailed([uploaded_file], prompt)
+                    text, finish_reason, usage = self._call_with_retry_with_usage(
+                        [uploaded_file], prompt
+                    )
             else:
                 uploaded_file = self._upload_file(pdf_path)
-                text, finish_reason = self._call_with_retry_detailed([uploaded_file], prompt)
+                text, finish_reason, usage = self._call_with_retry_with_usage(
+                    [uploaded_file], prompt
+                )
+
+            if usage.has_usage:
+                self._log_token_usage(
+                    pdf_path.name,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    thoughts_tokens=usage.thoughts_tokens,
+                    cached_tokens=usage.cached_tokens,
+                    total_tokens=usage.total_tokens,
+                )
 
             # Completeness sentinel: the model is asked to emit a terminal
             # ``<!-- OCR-END -->`` line after the LAST page. Capture its presence
@@ -701,24 +889,27 @@ class OCRProcessor:
                 extracted_images=extracted_images,
                 mode=MODE_WHOLE_PDF,
                 recovered_page_numbers=recovered_page_numbers,
+                input_tokens=usage.input_tokens if usage.has_usage else None,
+                output_tokens=usage.output_tokens if usage.has_usage else None,
             )
         except Exception as e:
-            logger.error(f"Error processing {pdf_path}: {e}")
+            err_msg = self._format_error(e)
+            logger.error("Error processing %s: %s", pdf_path, err_msg)
             return OCRResult(
                 file_path=pdf_path,
                 pages=[],
                 success=False,
-                error=str(e),
+                error=err_msg,
                 processing_time=time.time() - start_time,
                 mode=MODE_WHOLE_PDF,
             )
         finally:
             # Clean up the uploaded file from the Files API (48h retention).
-            if uploaded_file is not None:
+            if uploaded_file is not None and getattr(uploaded_file, "name", None):
                 try:
                     self.client.files.delete(name=uploaded_file.name)
                 except Exception as del_err:
-                    logger.debug(f"Failed to delete uploaded file: {del_err}")
+                    logger.debug("Failed to delete uploaded file: %s", self._format_error(del_err))
 
     def _process_pdf_per_page(
         self,
@@ -731,8 +922,8 @@ class OCRProcessor:
 
         Each page is an independent Gemini call so page boundaries and per-page
         failures are real. A page that fails is recorded in ``page_errors`` and
-        emits an explicit failure marker in its slot, so the page count and
-        ``## Page N`` numbering stay aligned with the source PDF.
+        omitted from ``pages`` (no failure placeholder is written as page content),
+        while succeeded pages keep their physical ``## Page N`` numbers.
         """
         start_time = time.time()
 
@@ -743,12 +934,13 @@ class OCRProcessor:
             self.config.validate_file_size(pdf_path)
             doc = fitz.open(pdf_path)
         except Exception as e:
-            logger.error(f"Error opening {pdf_path}: {e}")
+            err_msg = self._format_error(e)
+            logger.error("Error opening %s: %s", pdf_path, err_msg)
             return OCRResult(
                 file_path=pdf_path,
                 pages=[],
                 success=False,
-                error=str(e),
+                error=err_msg,
                 processing_time=time.time() - start_time,
                 mode=MODE_PER_PAGE,
             )
@@ -756,7 +948,14 @@ class OCRProcessor:
         try:
             num_pages = len(doc)
             pages: list[str] = []
+            succeeded_page_numbers: list[int] = []
             page_errors: dict[int, str] = {}
+            total_input_tokens = 0
+            total_output_tokens = 0
+            total_thoughts_tokens = 0
+            total_cached_tokens = 0
+            total_all_tokens = 0
+            has_usage = False
             zoom = PDF_RENDER_DPI / 72.0
             matrix = fitz.Matrix(zoom, zoom)
 
@@ -774,6 +973,8 @@ class OCRProcessor:
             )
 
             def run() -> None:
+                nonlocal total_input_tokens, total_output_tokens, total_thoughts_tokens
+                nonlocal total_cached_tokens, total_all_tokens, has_usage
                 task_id = None
                 if progress_ctx is not None:
                     task_id = progress_ctx.add_task(f"OCR {pdf_path.name}", total=num_pages)
@@ -781,13 +982,26 @@ class OCRProcessor:
                     page_no = page_idx + 1
                     try:
                         pix = doc[page_idx].get_pixmap(matrix=matrix)
-                        image = Image.open(io.BytesIO(pix.tobytes("png")))
-                        text = self._ocr_image(image, task, custom_prompt)
+                        image: Image.Image = Image.open(io.BytesIO(pix.tobytes("png")))
+                        text, usage = self._ocr_image_with_usage(image, task, custom_prompt)
                         pages.append(text)
+                        succeeded_page_numbers.append(page_no)
+                        if usage.has_usage:
+                            has_usage = True
+                            total_input_tokens += usage.input_tokens
+                            total_output_tokens += usage.output_tokens
+                            total_thoughts_tokens += usage.thoughts_tokens
+                            total_cached_tokens += usage.cached_tokens
+                            total_all_tokens += usage.total_tokens
                     except Exception as page_err:
-                        logger.error(f"Page {page_no} of {pdf_path.name} failed: {page_err}")
-                        page_errors[page_no] = str(page_err)
-                        pages.append(f"*[OCR failed for page {page_no}]*")
+                        err_msg = self._format_error(page_err)
+                        logger.error(
+                            "Error processing %s (page %d): %s",
+                            pdf_path,
+                            page_no,
+                            err_msg,
+                        )
+                        page_errors[page_no] = err_msg
                     if progress_ctx is not None and task_id is not None:
                         progress_ctx.advance(task_id)
 
@@ -796,6 +1010,16 @@ class OCRProcessor:
                     run()
             else:
                 run()
+
+            if has_usage:
+                self._log_token_usage(
+                    pdf_path.name,
+                    total_input_tokens,
+                    total_output_tokens,
+                    thoughts_tokens=total_thoughts_tokens,
+                    cached_tokens=total_cached_tokens,
+                    total_tokens=total_all_tokens,
+                )
 
             extracted_images: list[dict[str, Any]] = []
             if self.config.include_images:
@@ -806,6 +1030,11 @@ class OCRProcessor:
 
             success = not page_errors
             error = None if success else f"{len(page_errors)} of {num_pages} page(s) failed"
+            page_nums = (
+                succeeded_page_numbers
+                if (pages and len(succeeded_page_numbers) != num_pages)
+                else None
+            )
             return OCRResult(
                 file_path=pdf_path,
                 pages=pages,
@@ -815,6 +1044,9 @@ class OCRProcessor:
                 page_errors=page_errors,
                 extracted_images=extracted_images,
                 mode=MODE_PER_PAGE,
+                recovered_page_numbers=page_nums,
+                input_tokens=total_input_tokens if has_usage else None,
+                output_tokens=total_output_tokens if has_usage else None,
             )
         finally:
             doc.close()
@@ -854,31 +1086,34 @@ class OCRProcessor:
         result: OCRResult,
         output_root: Path,
         rel_key: str,
-    ) -> Path:
+    ) -> Path | None:
         """Write the aggregated markdown + figures for one document.
 
         The layout is determined entirely by the contract package:
         ``<output_root>/<rel/dir>/<stem>/<stem>.md`` plus a ``figures/`` folder.
         Figures are normalised to PNG and named ``figure_<N>_page<P>.png`` with
         resolving links appended to the markdown.
+
+        When no pages succeeded (``Status.FAILED``), no markdown file or failure
+        placeholder is written to disk (any stale markdown file from a prior run
+        is removed), and ``None`` is returned.
         """
         doc_dir = doc_dir_for(output_root, rel_key)
         doc_dir.mkdir(parents=True, exist_ok=True)
-        markdown_path = markdown_path_for(doc_dir, rel_key)
+        markdown_path = Path(markdown_path_for(doc_dir, rel_key))
+
+        if not result.pages:
+            markdown_path.unlink(missing_ok=True)
+            return None
 
         # Build the clean markdown body: pages under ## Page N, no frontmatter.
-        # On the whole-PDF path, pass the recovered PHYSICAL page numbers so a
-        # model-skipped page (e.g. markers 1,3 with 2 omitted) is labeled by its
-        # source number instead of being silently renumbered to 1..N. The per-page
-        # path leaves recovered_page_numbers=None and is labeled 1..N as before.
-        if result.pages:
-            page_numbers = result.recovered_page_numbers
-            if page_numbers is not None and len(page_numbers) == len(result.pages):
-                body = assemble_pages(result.pages, page_numbers=page_numbers)
-            else:
-                body = assemble_pages(result.pages)
+        # On the whole-PDF path (or partial per-page), pass physical page numbers
+        # so omitted/failed pages do not renumber subsequent pages.
+        page_numbers = result.recovered_page_numbers
+        if page_numbers is not None and len(page_numbers) == len(result.pages):
+            body = assemble_pages(result.pages, page_numbers=page_numbers)
         else:
-            body = "*[OCR Failed]*\n"
+            body = assemble_pages(result.pages)
 
         # Save & link extracted figures (normalised to PNG).
         figure_links = self._save_figures(result, doc_dir)
@@ -907,7 +1142,7 @@ class OCRProcessor:
             filename = figure_filename(figure_counter, page_no)
             img_path = figures_dir / filename
             try:
-                image = Image.open(io.BytesIO(img_info["data"]))
+                image: Image.Image = Image.open(io.BytesIO(img_info["data"]))
                 if image.mode not in ("RGB", "RGBA"):
                     image = image.convert("RGB")
                 image.save(img_path, format="PNG")
@@ -921,7 +1156,7 @@ class OCRProcessor:
         self,
         result: OCRResult,
         file_path: Path,
-        markdown_path: Path,
+        markdown_path: Path | None,
         output_root: Path,
     ) -> DocMetadata:
         """Assemble the per-document metadata record from a result."""
@@ -934,6 +1169,8 @@ class OCRProcessor:
                 )
             elif result.error:
                 error = result.error
+            if error is not None:
+                error = redact_secrets(error, (self.config.api_key,))
         if status is Status.COMPLETED:
             # A completed doc was definitely readable; record its real digest.
             checksum = sha256_checksum(file_path)
@@ -951,7 +1188,7 @@ class OCRProcessor:
             backend=BACKEND,
             processing_time=result.processing_time,
             timestamp=utc_timestamp(),
-            output_path=str(markdown_path.relative_to(output_root)),
+            output_path=str(markdown_path.relative_to(output_root)) if markdown_path else "",
             pages=result.page_count,
             error=error,
             fingerprint=self._run_fingerprint,
@@ -966,12 +1203,12 @@ class OCRProcessor:
         output_root: Path,
         rel_key: str,
         index: RootIndex,
-    ) -> tuple[DocMetadata, Path]:
+    ) -> tuple[DocMetadata, Path | None]:
         """Write markdown, figures, and BOTH metadata levels for one document.
 
-        Always writes output (markdown + per-doc + root metadata) regardless of
-        success, so failures are recorded with ``status=failed`` per the canon.
-        Returns ``(metadata, markdown_path)`` (caller maps status to outcome).
+        Always writes metadata (per-doc + root) regardless of success, so
+        failures are recorded with ``status=failed`` per the canon. Returns
+        ``(metadata, markdown_path)`` (caller maps status to outcome).
         """
         markdown_path = self.save_results(result, output_root, rel_key)
         meta = self._build_doc_metadata(result, file_path, markdown_path, output_root)
@@ -979,6 +1216,8 @@ class OCRProcessor:
         write_doc_metadata(doc_dir, rel_key, meta)
         with self._lock:
             index.record(rel_key, meta)
+            if meta.status is not Status.COMPLETED and meta.error:
+                self.last_errors.append(f"{rel_key}: {meta.error}")
         return meta, markdown_path
 
     def _persist_failure(
@@ -1006,7 +1245,7 @@ class OCRProcessor:
             file_path=file_path,
             pages=[],
             success=False,
-            error=error,
+            error=redact_secrets(error, (self.config.api_key,)),
         )
         return self._persist(synthesized, file_path, output_root, rel_key, index)[0]
 
@@ -1027,18 +1266,7 @@ class OCRProcessor:
         The returned :class:`RunOutcome` carries the uniform exit policy: nonzero
         if any file or page failed, across both single-file and batch runs.
         """
-        # Stamp the run-config fingerprint so a re-run under a different
-        # model/backend/task/prompt OR a different output-affecting flag
-        # invalidates the cache and reprocesses, instead of silently reusing
-        # output keyed only on the input checksum. ``extra`` carries the RESOLVED
-        # effective flags that change what output an input produces:
-        #   * ``pdf_mode`` — a completed/truncated ``--whole-pdf`` run must NOT be
-        #     skipped on a later default ``auto`` run (auto would then never get a
-        #     chance to fall back to per-page).
-        #   * ``include_images`` — a ``--no-images`` run must NOT be skipped on a
-        #     later ``--include-images`` run (figures would stay permanently
-        #     missing). Single images are unaffected by pdf_mode but the flag set
-        #     is uniform per run, so both are always folded in.
+        self.last_errors = []
         self._run_fingerprint = run_fingerprint(
             self.model_name,
             BACKEND,
@@ -1106,7 +1334,7 @@ class OCRProcessor:
             outcome.add(
                 meta.status,
                 detail=None if meta.status is Status.COMPLETED else rel_key,
-                output_path=str(markdown_path),
+                output_path=str(markdown_path) if markdown_path is not None else None,
             )
             if meta.status is Status.COMPLETED:
                 console.print("\n[green]Success[/green]")
@@ -1116,10 +1344,11 @@ class OCRProcessor:
         except Exception as e:
             # Pre-OCRResult exception (or a _persist failure): record durable
             # status=failed metadata rather than letting it abort the run.
-            logger.error(f"Error processing {rel_key}: {e}")
-            self._persist_failure(str(e), file_path, output_root, rel_key, index)
+            err_msg = self._format_error(e)
+            logger.error("Error processing %s: %s", rel_key, err_msg)
+            self._persist_failure(err_msg, file_path, output_root, rel_key, index)
             outcome.add(Status.FAILED, detail=rel_key)
-            console.print(f"\n[red]Failed:[/red] {e}")
+            console.print(f"\n[red]Failed:[/red] {err_msg}")
         return outcome
 
     def _process_directory(
@@ -1208,23 +1437,24 @@ class OCRProcessor:
                     result = self.process_file(
                         file_path, task=task, custom_prompt=custom_prompt, show_progress=False
                     )
-                    meta, _ = self._persist(result, file_path, output_root, rel_key, index)
+                    meta, markdown_path = self._persist(
+                        result, file_path, output_root, rel_key, index
+                    )
                     outcome.add(
                         meta.status,
                         detail=None if meta.status is Status.COMPLETED else rel_key,
-                        output_path=str(
-                            markdown_path_for(doc_dir_for(output_root, rel_key), rel_key)
-                        ),
+                        output_path=str(markdown_path) if markdown_path is not None else None,
                     )
                     if meta.status is Status.COMPLETED:
                         console.print(f"  [green]OK[/green] ({result.processing_time:.1f}s)\n")
                     else:
                         console.print(f"  [red]{meta.status.value.upper()}: {meta.error}[/red]\n")
                 except Exception as e:
-                    logger.error(f"Error processing {rel_key}: {e}")
-                    self._persist_failure(str(e), file_path, output_root, rel_key, index)
+                    err_msg = self._format_error(e)
+                    logger.error("Error processing %s: %s", rel_key, err_msg)
+                    self._persist_failure(err_msg, file_path, output_root, rel_key, index)
                     outcome.add(Status.FAILED, detail=rel_key)
-                    console.print(f"  [red]ERROR: {e}[/red]\n")
+                    console.print(f"  [red]ERROR: {err_msg}[/red]\n")
 
         total_time = time.time() - start_time
         console.print(
@@ -1275,7 +1505,7 @@ class OCRProcessor:
                         outcome.add(
                             meta.status,
                             detail=None if meta.status is Status.COMPLETED else rel_key,
-                            output_path=str(markdown_path),
+                            output_path=str(markdown_path) if markdown_path is not None else None,
                         )
                         if meta.status is Status.COMPLETED:
                             console.print(
@@ -1290,12 +1520,15 @@ class OCRProcessor:
                         # itself failed): persist durable status=failed metadata so
                         # the doc is not silently dropped (canon SYS-02), matching
                         # the serial path's behavior. _persist_failure is best-effort.
-                        console.print(f"  [red]ERROR[/red] {rel_key}: {e}")
+                        err_msg = self._format_error(e)
+                        console.print(f"  [red]ERROR[/red] {rel_key}: {err_msg}")
                         try:
-                            self._persist_failure(str(e), file_path, output_root, rel_key, index)
+                            self._persist_failure(err_msg, file_path, output_root, rel_key, index)
                         except Exception as persist_err:
                             logger.error(
-                                f"Failed to persist failure metadata for {rel_key}: {persist_err}"
+                                "Failed to persist failure metadata for %s: %s",
+                                rel_key,
+                                self._format_error(persist_err),
                             )
                         outcome.add(Status.FAILED, detail=rel_key)
 

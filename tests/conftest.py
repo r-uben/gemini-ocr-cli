@@ -47,8 +47,7 @@ def fixtures_dir() -> Path:
 
 @pytest.fixture
 def sample_image(tmp_path: Path) -> Path:
-    """Create a sample test image with a line of text (a blank image gives Gemini nothing
-    to read, and gemini-3.8-flash answers it with an empty response)."""
+    """Create a sample test image with a line of text."""
     img_path = tmp_path / "sample.png"
     img = Image.new("RGB", (400, 100), color="white")
     ImageDraw.Draw(img).text((10, 40), "Scope 1 emissions 1.61", fill="black")
@@ -80,12 +79,12 @@ def sample_pdf(tmp_path: Path) -> Path:
 @pytest.fixture
 def mock_config():
     """Create a mock config with test values."""
-    from gemini_ocr.config import Config
+    from gemini_ocr.config import DEFAULT_MODEL, Config
 
     with patch.dict(os.environ, {"GEMINI_API_KEY": "test-api-key"}):
         config = Config()
         config.api_key = "test-api-key"
-        config.model = "gemini-3-flash-preview"
+        config.model = DEFAULT_MODEL
         config.verbose = False
         config.quiet = False
         config.max_workers = 1
@@ -94,7 +93,11 @@ def mock_config():
         yield config
 
 
-def make_gemini_response(text: str = "Extracted text from document") -> MagicMock:
+def make_gemini_response(
+    text: str = "Extracted text from document",
+    finish_reason: str = "STOP",
+    usage_metadata: MagicMock | None = None,
+) -> MagicMock:
     """Build a GenerateContentResponse mock whose parts yield `text`.
 
     The processor extracts text by walking ``candidates[0].content.parts`` (the
@@ -108,9 +111,10 @@ def make_gemini_response(text: str = "Extracted text from document") -> MagicMoc
     content.parts = [part]
     candidate = MagicMock()
     candidate.content = content
-    candidate.finish_reason = "STOP"
+    candidate.finish_reason = finish_reason
     resp = MagicMock()
     resp.candidates = [candidate]
+    resp.usage_metadata = usage_metadata
     return resp
 
 

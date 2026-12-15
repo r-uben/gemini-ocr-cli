@@ -118,7 +118,7 @@ class TestProcessorConformance:
         # Engine-supplied provenance the contract harness does not pin (backend/model).
         doc_meta = json.loads((out / "sample" / "metadata.json").read_text())
         assert doc_meta["backend"] == "gemini-api"
-        assert doc_meta["model"] == "gemini-3-flash-preview"
+        assert doc_meta["model"] == "gemini-4-hydrogen"
         assert doc_meta["output_path"] == "sample/sample.md"
 
     def test_nested_batch_conforms(self, processor, tmp_path):
@@ -162,13 +162,20 @@ class TestProcessorConformance:
         # A per-page failure must propagate to a nonzero exit.
         assert outcome.exit_code != 0
 
-        # Output still written, recorded partial; harness verifies exit-policy wiring.
+        # Output still written with succeeded pages only (no placeholder), recorded partial.
         assert_conforms(
             out,
-            [ExpectedDoc(rel_key="sample.pdf", pages=3, status="partial")],
+            [ExpectedDoc(rel_key="sample.pdf", pages=2, status="partial")],
             require_failures_nonzero_exit=True,
         )
+        body = (out / "sample" / "sample.md").read_text()
+        assert "text 1" in body
+        assert "text 3" in body
+        assert "## Page 1" in body
+        assert "## Page 3" in body
+        assert "*[OCR failed" not in body
         doc_meta = json.loads((out / "sample" / "metadata.json").read_text())
+        assert doc_meta["pages"] == 2
         assert "error" in doc_meta
 
     def test_total_failure_conforms_with_failed_status(self, processor, tmp_path):
@@ -179,7 +186,8 @@ class TestProcessorConformance:
         outcome = processor.process(pdf, output_path=out)
         assert outcome.exit_code != 0
 
-        # Every page failed and no usable text -> failed (no markdown required).
+        # Every page failed and no usable text -> failed (no placeholder .md written).
+        assert not (out / "sample" / "sample.md").exists()
         assert_conforms(
             out,
             [ExpectedDoc(rel_key="sample.pdf", status="failed")],
@@ -352,6 +360,97 @@ class TestImageDocConformance:
         # scan.png -> scan_png/scan.md and verifies inline image links resolve.
         assert_conforms(out, [ExpectedDoc(rel_key="scan.png", pages=1, status="completed")])
         assert (out / "scan_png" / "scan.md").exists()
+
+
+class TestImageDirectoryConformance:
+    """socr per-page PNG mode: directory of page_NNNN.png images."""
+
+    def test_image_dir_all_succeed_conforms(self, processor, tmp_path):
+        from PIL import Image as _Image
+
+        images_dir = tmp_path / "images"
+        images_dir.mkdir()
+        for idx in (1, 2):
+            _Image.new("RGB", (50, 50), "white").save(images_dir / f"page_{idx:04d}.png")
+        out = tmp_path / "out"
+
+        counter = {"n": 0}
+
+        def gen(*args, **kwargs):
+            counter["n"] += 1
+            return _mock_page_response(f"Text for image {counter['n']}")
+
+        processor.client.models.generate_content.side_effect = gen
+
+        outcome = processor.process(images_dir, output_path=out)
+        assert outcome.exit_code == 0
+        assert_conforms(
+            out,
+            [
+                ExpectedDoc(rel_key="page_0001.png", pages=1, status="completed"),
+                ExpectedDoc(rel_key="page_0002.png", pages=1, status="completed"),
+            ],
+            require_failures_nonzero_exit=False,
+        )
+        assert "Text for image 1" in (out / "page_0001_png" / "page_0001.md").read_text()
+        assert "Text for image 2" in (out / "page_0002_png" / "page_0002.md").read_text()
+
+    def test_image_dir_partial_failure_preserves_succeeded_and_no_placeholder(
+        self, processor, tmp_path
+    ):
+        from google.genai import types
+        from PIL import Image as _Image
+
+        images_dir = tmp_path / "images"
+        images_dir.mkdir()
+        for idx in (1, 2, 3):
+            _Image.new("RGB", (50, 50), "white").save(images_dir / f"page_{idx:04d}.png")
+        out = tmp_path / "out"
+
+        counter = {"n": 0}
+
+        def gen(*args, **kwargs):
+            counter["n"] += 1
+            if counter["n"] == 2:
+                cand = MagicMock()
+                cand.finish_reason = types.FinishReason.RECITATION
+                cand.content = MagicMock(parts=[])
+                cand.safety_ratings = None
+                resp = MagicMock()
+                resp.candidates = [cand]
+                resp.usage_metadata = None
+                return resp
+            return _mock_page_response(f"Page {counter['n']} ok")
+
+        processor.client.models.generate_content.side_effect = gen
+
+        outcome = processor.process(images_dir, output_path=out)
+        assert outcome.exit_code != 0
+        assert outcome.completed == 2
+        assert outcome.failed == 1
+
+        # Succeeded pages are preserved on disk; failed page has NO placeholder .md.
+        assert (out / "page_0001_png" / "page_0001.md").exists()
+        assert not (out / "page_0002_png" / "page_0002.md").exists()
+        assert (out / "page_0003_png" / "page_0003.md").exists()
+
+        # Scripted -q outputs list only succeeded files.
+        assert str(out / "page_0001_png" / "page_0001.md") in outcome.outputs
+        assert str(out / "page_0003_png" / "page_0003.md") in outcome.outputs
+        assert all("page_0002.md" not in p for p in outcome.outputs)
+
+        assert_conforms(
+            out,
+            [
+                ExpectedDoc(rel_key="page_0001.png", pages=1, status="completed"),
+                ExpectedDoc(rel_key="page_0002.png", status="failed"),
+                ExpectedDoc(rel_key="page_0003.png", pages=1, status="completed"),
+            ],
+            require_failures_nonzero_exit=True,
+        )
+        p2_meta = json.loads((out / "page_0002_png" / "metadata.json").read_text())
+        assert p2_meta["status"] == "failed"
+        assert "RECITATION" in p2_meta["error"]
 
 
 class TestNativeAndFallbackConformance:

@@ -55,9 +55,11 @@ class TestConfigDefaults:
     """Tests for default configuration values."""
 
     def test_default_model(self):
+        from gemini_ocr.config import DEFAULT_MODEL
+
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test"}, clear=True):
             config = Config()
-            assert config.model == "gemini-3.8-flash"
+            assert config.model == DEFAULT_MODEL == "gemini-4-hydrogen"
 
     def test_default_max_file_size(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test"}, clear=True):

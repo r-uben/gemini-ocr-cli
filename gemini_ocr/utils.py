@@ -1,7 +1,9 @@
 """Utility functions for Gemini OCR CLI."""
 
 import logging
+import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,67 @@ SUPPORTED_DOCUMENTS = {".pdf"}
 SUPPORTED_EXTENSIONS = SUPPORTED_IMAGES | SUPPORTED_DOCUMENTS
 
 
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Google Gemini / AI Studio API keys
+    (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED]"),
+    # Query parameters like ?key=... or &api_key=...
+    (re.compile(r"([?&](?:api_?)?key=)[^&\s'\"`]+", re.IGNORECASE), r"\1[REDACTED]"),
+    # HTTP headers like x-goog-api-key: ... or Authorization: Bearer ...
+    (re.compile(r"(x-goog-api-key\s*[:=]\s*)[^\s,;'\"`]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (
+        re.compile(r"(Authorization\s*[:=]\s*Bearer\s+)[^\s,;'\"`]+", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+    # Env / key-value forms: GEMINI_API_KEY=..., api_key=...
+    (
+        re.compile(
+            r"((?:GEMINI|GOOGLE)_API_KEY\s*[:=]\s*|(?:\bapi[_-]?key|\bapikey)\s*[:=]\s*)"
+            r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
+    """Scrub API keys and credential-bearing headers/URLs from ``text``."""
+    if not text:
+        return text
+    result = text
+    for pattern, repl in _SECRET_PATTERNS:
+        result = pattern.sub(repl, result)
+
+    candidates = set(extra_secrets)
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(env_name, "")
+        if val:
+            candidates.add(val)
+
+    for secret in sorted((s for s in candidates if s), key=len, reverse=True):
+        result = result.replace(secret, "[REDACTED]")
+    return result
+
+
+def format_error(exc: Exception, extra_secrets: Iterable[str] = ()) -> str:
+    """Format an exception into a single-line, redacted, actionable error message."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        status = getattr(exc, "status", None)
+        message = getattr(exc, "message", None)
+        prefix = f"HTTP {code} {status}" if status else f"HTTP {code}"
+        detail = message if isinstance(message, str) and message.strip() else str(exc)
+        raw = f"{prefix}: {detail}" if detail else prefix
+    else:
+        msg = str(exc).strip()
+        raw = msg if msg else type(exc).__name__
+        if isinstance(exc, TimeoutError) and "time" not in raw.lower():
+            raw = f"TimeoutError: {raw}"
+
+    single_line = re.sub(r"\s+", " ", raw).strip()
+    return redact_secrets(single_line, extra_secrets)
+
+
 def setup_logging(level: str = "INFO", verbose: bool = False) -> None:
     """Configure logging for the application."""
     log_level = logging.DEBUG if verbose else getattr(logging, level.upper(), logging.INFO)
@@ -24,6 +87,12 @@ def setup_logging(level: str = "INFO", verbose: bool = False) -> None:
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    logging.getLogger("gemini_ocr").setLevel(log_level)
+    # Never dump raw HTTP headers (which carry x-goog-api-key) via httpcore.
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    if not verbose:
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("google_genai").setLevel(logging.WARNING)
 
 
 def is_supported_file(file_path: Path) -> bool:
@@ -70,13 +139,14 @@ def sanitize_filename(filename: str, max_length: int | None = 200) -> str:
     return sanitized or "unnamed"
 
 
-def format_file_size(size_bytes: int) -> str:
+def format_file_size(size_bytes: int | float) -> str:
     """Format file size in human-readable format."""
+    size = float(size_bytes)
     for unit in ["B", "KB", "MB", "GB"]:
-        if size_bytes < 1024:
-            return f"{size_bytes:.1f} {unit}"
-        size_bytes /= 1024
-    return f"{size_bytes:.1f} TB"
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
 
 
 def determine_output_path(
@@ -89,7 +159,7 @@ def determine_output_path(
     creates the directory. Output-shape logic lives in the shared contract
     package; this helper exists for backward-compatible callers.
     """
-    base_output = resolve_output_root(input_path, output_path)
+    base_output = Path(resolve_output_root(input_path, output_path))
     base_output.mkdir(parents=True, exist_ok=True)
     return base_output
 
